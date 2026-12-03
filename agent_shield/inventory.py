@@ -49,7 +49,9 @@ class Package:
     scope: str = "prod"
 
     def key(self):
-        return (self.ecosystem.lower(), self.name.lower())
+        # Whitespace is clerical, not identity: a padded name must
+        # still match the feed (round-3 campaign, D3-5).
+        return (self.ecosystem.strip().lower(), self.name.strip().lower())
 
 
 @dataclass
@@ -61,24 +63,36 @@ class Inventory:
         return len(self.packages)
 
 
+def _require_entry(raw, what):
+    if not isinstance(raw, dict) or "name" not in raw or "version" not in raw:
+        raise ValueError(
+            "every {0} entry needs at least a 'name' and a 'version'".format(what)
+        )
+    return raw
+
+
 def _packages_from_component(component):
+    if not isinstance(component, dict):
+        raise ValueError("every component entry must be a JSON object")
     out = []
     comp_name = component.get("name", "unnamed-component")
     comp_eco = component.get("ecosystem", "")
     for raw in component.get("packages", []) or []:
+        _require_entry(raw, "package")
         out.append(
             Package(
-                name=str(raw["name"]),
+                name=str(raw["name"]).strip(),
                 version=str(raw["version"]),
-                ecosystem=str(raw.get("ecosystem", comp_eco)),
+                ecosystem=str(raw.get("ecosystem", comp_eco)).strip(),
                 component=comp_name,
                 scope=str(raw.get("scope", "prod")),
             )
         )
     for raw in component.get("runtimes", []) or []:
+        _require_entry(raw, "runtime")
         out.append(
             Package(
-                name=str(raw["name"]),
+                name=str(raw["name"]).strip(),
                 version=str(raw["version"]),
                 ecosystem="runtime",
                 component=comp_name,
@@ -88,30 +102,50 @@ def _packages_from_component(component):
     return out
 
 
+def _flat_package(raw):
+    _require_entry(raw, "package")
+    return Package(
+        name=str(raw["name"]).strip(),
+        version=str(raw["version"]),
+        ecosystem=str(raw.get("ecosystem", "")).strip(),
+        component=str(raw.get("component", "inventory")),
+        scope=str(raw.get("scope", "prod")),
+    )
+
+
 def load_inventory(path):
     """Load and normalize an inventory JSON file into an Inventory."""
     with open(path, "r", encoding="utf-8") as fh:
         data = json.load(fh)
     inv = Inventory(source=str(path))
-    if isinstance(data, dict) and "components" in data:
-        for component in data["components"]:
+    if isinstance(data, dict) and ("components" in data or "packages" in data):
+        # Both shapes may appear in one file; every package in the
+        # file is assessed. The earlier loader took "components"
+        # only and silently dropped a flat "packages" list riding
+        # alongside it, shrinking the assessed set without a word
+        # (round-2 campaign, D2-3).
+        components = data.get("components") or []
+        if not isinstance(components, list):
+            raise ValueError("inventory 'components' must be a list")
+        for component in components:
             inv.packages.extend(_packages_from_component(component))
-    elif isinstance(data, dict) and "packages" in data:
-        for raw in data["packages"]:
-            inv.packages.append(
-                Package(
-                    name=str(raw["name"]),
-                    version=str(raw["version"]),
-                    ecosystem=str(raw.get("ecosystem", "")),
-                    component=str(raw.get("component", "inventory")),
-                    scope=str(raw.get("scope", "prod")),
-                )
-            )
+        flat = data.get("packages") or []
+        if not isinstance(flat, list):
+            raise ValueError("inventory 'packages' must be a list")
+        for raw in flat:
+            inv.packages.append(_flat_package(raw))
     elif isinstance(data, list):
-        # A bare list is treated as components.
+        # A bare list is treated as components. An entry that is not
+        # a component-shaped object is a malformed inventory, not a
+        # zero: silently skipping entries would let a bad file read
+        # as an empty inventory (round-2 campaign, D2-3).
         for component in data:
-            if isinstance(component, dict) and "packages" in component:
-                inv.packages.extend(_packages_from_component(component))
+            if not isinstance(component, dict) or "packages" not in component:
+                raise ValueError(
+                    "every entry in a bare-list inventory must be a "
+                    "component object with a 'packages' list"
+                )
+            inv.packages.extend(_packages_from_component(component))
     else:
         raise ValueError(
             "inventory file must contain a 'components' list or a 'packages' list"

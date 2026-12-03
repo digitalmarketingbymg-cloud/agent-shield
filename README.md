@@ -25,6 +25,13 @@ regression test. The suite now runs 63 tests, all passing. The
 full campaign record, including every defect found and the honest
 limits that remain, is in SHIP-REVIEW.md.
 
+v1.0.1 continues that campaign: four more rounds (120 further
+probes) under a test-repair-test rule that only stops when a full
+round finds nothing. Rounds 2 to 4 found and fixed 21 more defect
+groups; round 5 found nothing. Across all five rounds: 179 probes,
+34 defect groups fixed, and the suite now runs 93 tests, all
+passing. The rounds 2-5 record is in SHIP-REVIEW.md.
+
 ## What v1 does
 
 **Advisory matching (the watcher).** You keep a JSON inventory of
@@ -138,7 +145,7 @@ config.example.json shows every setting with placeholder values:
 
     python -m unittest discover -s tests -v
 
-The suite (63 tests) covers version range matching, the advisory
+The suite (93 tests) covers version range matching, the advisory
 matcher, the intake gate (including a hostile archive and a
 disguised executable), the connection watch baseline and change
 logic, the labyrinth tripwires, and the adversarial regression

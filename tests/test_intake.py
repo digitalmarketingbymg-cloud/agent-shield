@@ -80,22 +80,35 @@ class TestStructural(unittest.TestCase):
 
 class TestScanOnceState(unittest.TestCase):
     def test_second_sweep_skips_unchanged(self):
+        # A PASS file is fully skipped on the second sweep. (A file
+        # whose verdict was WARN or BLOCK is reported again while it
+        # remains in place — that is the round-2 D2-5 honesty rule,
+        # covered in test_adversarial_regressions.py. This test uses
+        # a stub clamscan so the fixture can earn a real PASS.)
         tmp = tempfile.mkdtemp()
         folder = os.path.join(tmp, "incoming")
         os.makedirs(folder)
         with open(os.path.join(folder, "a.txt"), "w") as fh:
             fh.write("hello")
+        stub = os.path.join(tmp, "stub-clamscan.sh")
+        with open(stub, "w") as fh:
+            fh.write("#!/bin/sh\necho \"$1: OK\"\nexit 0\n")
+        os.chmod(stub, 0o755)
         state = os.path.join(tmp, "state.json")
-        results1, skipped1 = intake.scan_path(folder, state_path=state)
+        results1, skipped1 = intake.scan_path(
+            folder, state_path=state, clamscan_path=stub)
         self.assertEqual(len(results1), 1)
+        self.assertEqual(results1[0]["verdict"], intake.PASS)
         self.assertEqual(skipped1, 0)
-        results2, skipped2 = intake.scan_path(folder, state_path=state)
+        results2, skipped2 = intake.scan_path(
+            folder, state_path=state, clamscan_path=stub)
         self.assertEqual(len(results2), 0)
         self.assertEqual(skipped2, 1)
         # A changed file is a new arrival.
         with open(os.path.join(folder, "a.txt"), "w") as fh:
             fh.write("hello again")
-        results3, skipped3 = intake.scan_path(folder, state_path=state)
+        results3, skipped3 = intake.scan_path(
+            folder, state_path=state, clamscan_path=stub)
         self.assertEqual(len(results3), 1)
         self.assertEqual(skipped3, 0)
 

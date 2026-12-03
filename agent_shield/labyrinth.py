@@ -53,8 +53,55 @@ def _load_state(base_dir):
     path = _state_path(base_dir)
     if os.path.isfile(path):
         with open(path, "r", encoding="utf-8") as fh:
-            return json.load(fh)
+            try:
+                state = json.load(fh)
+            except json.JSONDecodeError as exc:
+                # Same rule as the connection watch: corrupt state
+                # is a loud error, never a quiet fresh start
+                # (round-2 campaign, D2-12).
+                raise ValueError(
+                    "labyrinth state file is corrupt and cannot be "
+                    "trusted: {0} ({1})".format(path, exc)
+                )
+        if not isinstance(state, dict):
+            raise ValueError(
+                "labyrinth state file must contain a JSON object: "
+                + path
+            )
+        # The maps inside the state need the same validation as the
+        # state itself; a list-shaped "compartments" crashed the
+        # check with an AttributeError (round-4 campaign, D4-3).
+        for key in ("compartments", "decoys"):
+            if key in state and not isinstance(state[key], dict):
+                raise ValueError(
+                    "labyrinth state file has an unexpected shape "
+                    "and cannot be trusted: {0}".format(path)
+                )
+        return state
     return {"compartments": {}, "decoys": {}}
+
+
+def _confined(base_dir, rel):
+    """Resolve rel inside base_dir, refusing anything that escapes.
+
+    The planting functions take operator-supplied names; without
+    this check a "../" or absolute name wrote decoys and
+    compartments outside the labyrinth entirely (round-2 campaign,
+    D2-6).
+    """
+    # realpath, not abspath: a purely lexical check is defeated by
+    # a symlink planted inside the base that points outside it
+    # (round-3 campaign, D3-3). Resolving both sides through any
+    # links that exist today closes that route; the deepest
+    # existing ancestor is what realpath resolves, which is exactly
+    # where a planted link would sit.
+    base_real = os.path.realpath(base_dir)
+    full = os.path.realpath(os.path.join(base_real, rel))
+    if os.path.commonpath([base_real, full]) != base_real:
+        raise ValueError(
+            "path escapes the labyrinth base directory: {0!r}".format(rel)
+        )
+    return full
 
 
 def _save_state(base_dir, state):
@@ -67,7 +114,7 @@ def _save_state(base_dir, state):
 
 def create_compartment(base_dir, name):
     """Create a sealed compartment and record its (empty) manifest."""
-    comp_dir = os.path.join(base_dir, name)
+    comp_dir = _confined(base_dir, name)
     os.makedirs(comp_dir, exist_ok=True)
     os.chmod(comp_dir, 0o700)
     state = _load_state(base_dir)
@@ -99,7 +146,7 @@ def plant_decoy(base_dir, rel_path, kind="document"):
     paste, another system), something carried it there.
     """
     token = "CANARY-" + secrets.token_hex(16)
-    full = os.path.join(base_dir, rel_path)
+    full = _confined(base_dir, rel_path)
     os.makedirs(os.path.dirname(os.path.abspath(full)), exist_ok=True)
     if kind == "config":
         body = (

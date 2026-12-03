@@ -160,8 +160,16 @@ def range_is_valid(range_spec):
             m = _COMPARATOR.match(token)
             if not m:
                 return False
-            target_text = m.group(2)
+            op, target_text = m.group(1), m.group(2)
             if "x" in target_text.lower() or "*" in target_text:
+                # A wildcard pattern is only honored with no operator
+                # or an equality operator; combined with <, <=, > or
+                # >= the comparator can never match anything, so a
+                # feed carrying one would silently read as "not
+                # affected" for every version. Reject it here so the
+                # loader fails closed (round-2 campaign, D2-1).
+                if op in ("<", "<=", ">", ">="):
+                    return False
                 pieces = target_text.split(".")
                 if not all(
                     p.isdigit() or p.lower() in ("x", "*") for p in pieces

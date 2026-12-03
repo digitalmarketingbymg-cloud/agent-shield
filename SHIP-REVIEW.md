@@ -46,14 +46,17 @@ Path: ~/workspace/open-source/agent-shield/
   - cli.py: one command surface (match, intake, watch, labyrinth)
     with plain and JSON output and honest exit codes (a gate that
     cannot run exits 2, never 0).
-- tests/: 63 unit tests across all five modules plus the
-  adversarial regression suite, standard unittest.
+- tests/: unit tests across all five modules plus the adversarial
+  regression suite, standard unittest. The published v1.0.0 tree
+  carries 63; the current local tree carries 93 after the
+  rounds 2-5 addendum below.
 
 ## Test results
 
 Command: python3 -m unittest discover -s tests
 Result (after the 2026-12-03 campaign below): Ran 63 tests, OK.
-All 63 pass.
+All 63 pass. After the rounds 2-5 repairs in the addendum below:
+Ran 93 tests, OK. All 93 pass on the local tree.
 CLI smoke tests were also run end to end against the bundled
 examples: match reported 2 EXPOSED with fixed versions, intake
 blocked a disguised executable and quarantined a copy, a second
@@ -186,7 +189,58 @@ package spec (GUARDIAN-PACKAGE-SPEC-v1-DRAFT.md):
   signature is invisible to it whatever extension it wears, and a
   plain single-file .gz (not a tar.gz) draws a "could not be
   listed" WARN because the tar reader cannot open it. Nested
-  archive inspection is bounded (depth 3, 10 MB per member).
+  archive inspection is bounded (depth 3, 10 MB per member);
+  members above the read bound are inspected by head and name
+  only. Junk-prefixed (self-extracting style) zips are detected
+  at the top level and, within the read bound, inside members.
+  Since the rounds 2-5 addendum below: archive members are
+  content-checked as well as name-checked; sweeps report special
+  files (FIFOs, devices, dangling links) as WARN instead of
+  opening them; a previously non-PASS file is re-reported while
+  it remains in place; sweep state entries that record no verdict
+  are never trusted for a skip; and the sweep never scans its
+  own state file or its quarantined copies.
+- The labyrinth planting functions confine their paths to the
+  base directory, resolving symlinks: a decoy or compartment
+  cannot be planted outside the labyrinth by a "../" name, an
+  absolute path, or a symlink planted inside the base. The state
+  file remains the trust anchor for what was planted.
+- The feed and inventory loaders reject malformed shapes loudly
+  (a feed object with no "advisories" key, a range that can never
+  match such as ">=1.x", inventory entries missing name or
+  version), and package names and ecosystems are matched with
+  surrounding whitespace stripped.
+
+## Adversarial rounds 2-5, 2026-12-03 (THREE-TEST RULE addendum)
+
+After v1.0.0 shipped, the owner ordered the loop continued under
+a standing rule: test, repair, test, repair, test — move on only
+when a full round finds absolutely nothing. All rounds ran as
+simulations against a replica of the tree; no live system was a
+target. Full record:
+~/workspace/your_files/agent-shield-launch/ADVERSARIAL-ROUNDS-2-3.md
+
+- Round 2: 48 probes, 6 breached defect groups, 8 partial —
+  never-matching wildcard-comparator ranges accepted, a feed
+  missing its "advisories" key loading as empty, an inventory
+  shape silently dropped, content-disguised nested archives,
+  sweep silence about previously blocked files, labyrinth
+  planting paths escaping the base. All fixed.
+- Round 3: 29 probes, 4 breached, 1 partial — the sweep hung on
+  a FIFO, a broken symlink killed the sweep, symlink-assisted
+  labyrinth escape, junk-prefixed zips invisible, padded package
+  names missing the feed. All fixed.
+- Round 4: 17 probes, 1 breached group, 3 partial — the
+  junk-prefix gap at member level, the connwatch synthetic-name
+  collision, deeper state-shape validation, the sweep scanning
+  its own state file. All fixed.
+- Round 5: 26 probes, NOTHING FOUND. The loop closed per the rule.
+
+Every defect was fixed in code and locked with a permanent
+regression test. The local tree's suite is 93 tests, all passing.
+These fixes are staged locally only: the published v1.0.0
+release still contains the 63-test round-1 code, and
+republishing is the owner's separate decision.
 
 ## Decisions the owner still owns
 

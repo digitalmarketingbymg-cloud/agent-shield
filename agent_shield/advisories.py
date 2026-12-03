@@ -48,7 +48,7 @@ class Advisory:
     title: str = ""
 
     def key(self):
-        return (self.ecosystem.lower(), self.package.lower())
+        return (self.ecosystem.strip().lower(), self.package.strip().lower())
 
 
 def load_advisories(path):
@@ -56,11 +56,22 @@ def load_advisories(path):
     with open(path, "r", encoding="utf-8") as fh:
         data = json.load(fh)
     if isinstance(data, dict):
-        rows = data.get("advisories", [])
+        # A feed object without the "advisories" key is a truncated
+        # or mis-converted feed, not an empty one: loading it as
+        # zero advisories would let a bad feed read as a quiet day
+        # (round-2 campaign, D2-2). An explicit empty list is the
+        # only way to say "this feed names nothing".
+        if "advisories" not in data:
+            raise ValueError(
+                "advisory feed object must contain an 'advisories' list"
+            )
+        rows = data["advisories"]
     elif isinstance(data, list):
         rows = data
     else:
         raise ValueError("advisory feed must be a JSON object or list")
+    if not isinstance(rows, list):
+        raise ValueError("advisory feed 'advisories' must be a list")
     out = []
     for raw in rows:
         if not isinstance(raw, dict) or "id" not in raw or "package" not in raw:
@@ -69,8 +80,8 @@ def load_advisories(path):
             )
         adv = Advisory(
             id=str(raw["id"]),
-            package=str(raw["package"]),
-            ecosystem=str(raw.get("ecosystem", "")),
+            package=str(raw["package"]).strip(),
+            ecosystem=str(raw.get("ecosystem", "")).strip(),
             affected=str(raw.get("affected", "")),
             fixed=str(raw.get("fixed", "")),
             severity=str(raw.get("severity", "unknown")),

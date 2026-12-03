@@ -7,11 +7,15 @@ Three layers, worse verdict governs:
            behind a harmless extension, archive member inspection
            without extraction (path traversal names in POSIX and
            Windows forms, symlink and link members, executable
-           members, encrypted members, nested archives inspected
-           recursively to a bounded depth, total expansion measured
-           against the size cap), empty and oversize flags. The
-           archive parser follows the detected content kind, so an
-           archive renamed to a harmless extension is still opened.
+           members, encrypted members, special file members,
+           nested archives inspected recursively to a bounded
+           depth, total expansion measured against the size cap),
+           empty and oversize flags. The archive parser follows
+           the detected content kind, so an archive renamed to a
+           harmless extension is still opened, and archive members
+           are content-checked as well as name-checked: executable
+           bytes or archive bytes inside a member are found
+           whatever the member is named.
   Layer B  ClamAV, when a clamscan binary is available: Agent Shield
            shells out to the operator's own local ClamAV. Files are
            scanned locally and never uploaded anywhere. When ClamAV
@@ -28,7 +32,10 @@ named in every result. It never means "proven safe".
 
 A hash-keyed state file makes directory sweeps scan-once: an
 unchanged file (same SHA-256) is skipped and counted, a changed
-file is a new arrival and is scanned again.
+file is a new arrival and is scanned again. Skipping is honest:
+a file whose previous verdict was not PASS is reported again with
+that verdict while it remains in place, and a state entry that
+records no verdict is never trusted for a skip.
 """
 
 from __future__ import annotations
@@ -93,7 +100,11 @@ def _detect_kind(head):
     for prefix, kind in _SIGNATURES:
         if head.startswith(prefix):
             return kind
-    if head.startswith(b"ustar") or head[257:262] == b"ustar":
+    # Tar magic ("ustar") lives at offset 257 in the header block.
+    # Matching it at offset 0 misdetected plain text files that
+    # happen to start with the word "ustar" (round-2 campaign,
+    # D2-10).
+    if head[257:262] == b"ustar":
         return "tar"
     return None
 
@@ -136,6 +147,36 @@ def _expansion_finding(total, max_bytes, prefix=""):
     return []
 
 
+_KIND_TO_ARCHIVE_EXT = {"zip": ".zip", "tar": ".tar", "gzip": ".tgz"}
+
+
+def _content_findings(head, member_ext, label, data=None):
+    """Magic-byte findings for one archive member's content.
+
+    Returns (findings, content_kind). Member content was never
+    inspected in v1's first build: an executable renamed to a
+    harmless member name, or an archive renamed inside another
+    archive, passed silently (round-2 campaign, D2-4 and D2-7).
+    The same rules the top level lives by now apply to members.
+    When the caller supplies the member's full bytes (bounded by
+    the nested-read cap), a junk-prefixed zip member is detected
+    too — the head alone starts with junk (round-4 campaign, D4-1).
+    """
+    findings = []
+    kind = _detect_kind(head) if head else None
+    if kind is None and data is not None and zipfile.is_zipfile(
+            io.BytesIO(data)):
+        kind = "zip"
+    if kind in _EXECUTABLE_KINDS:
+        allowed = _KIND_EXTENSIONS.get(kind, set())
+        if member_ext not in allowed:
+            findings.append(
+                (BLOCK, "executable content ({0}) in archive member behind "
+                        "extension '{1}': {2}".format(
+                            kind, member_ext or "none", label)))
+    return findings, kind
+
+
 def _zip_findings(zf, max_bytes, depth=0, prefix=""):
     findings = []
     total = 0
@@ -147,7 +188,11 @@ def _zip_findings(zf, max_bytes, depth=0, prefix=""):
         if _member_escapes(name):
             findings.append((BLOCK, "archive member path escapes the archive: " + label))
         mode = info.external_attr >> 16
-        if info.create_system == 3 and stat.S_ISLNK(mode):
+        # The Unix mode bits in external_attr say what the member is
+        # regardless of which system created the archive; requiring
+        # create_system == 3 let a Windows-origin symlink member
+        # pass unflagged (round-2 campaign, D2-9).
+        if stat.S_ISLNK(mode):
             try:
                 target = zf.read(info).decode("utf-8", "replace").strip()
             except Exception:
@@ -158,7 +203,38 @@ def _zip_findings(zf, max_bytes, depth=0, prefix=""):
             else:
                 findings.append((WARN, "symlink member in archive: " + label))
             continue
-        if member_ext in _ARCHIVE_EXTS:
+        content_archive = False
+        if not name.endswith("/") and info.file_size > 0:
+            data = None
+            head = b""
+            if info.file_size <= _MAX_NESTED_READ:
+                try:
+                    data = zf.read(info)
+                    head = data[:512]
+                except Exception:
+                    data = None
+            if data is None:
+                try:
+                    with zf.open(info) as fh:
+                        head = fh.read(512)
+                except Exception:
+                    head = b""
+            cfindings, ckind = _content_findings(head, member_ext, label, data)
+            findings.extend(cfindings)
+            if ckind in _KIND_TO_ARCHIVE_EXT and member_ext not in _ARCHIVE_EXTS:
+                content_archive = True
+                findings.append((WARN, "nested archive member "
+                                       "(detected by content): " + label))
+                if depth < _MAX_NEST_DEPTH and info.file_size <= _MAX_NESTED_READ:
+                    try:
+                        payload = data if data is not None else zf.read(info)
+                        findings.extend(_archive_bytes_findings(
+                            payload, _KIND_TO_ARCHIVE_EXT[ckind], max_bytes,
+                            depth + 1, label + "!"))
+                    except Exception:
+                        findings.append((WARN, "nested archive could not be "
+                                                "inspected: " + label))
+        if member_ext in _ARCHIVE_EXTS and not content_archive:
             findings.append((WARN, "nested archive member: " + label))
             if depth < _MAX_NEST_DEPTH and info.file_size <= _MAX_NESTED_READ:
                 try:
@@ -193,7 +269,48 @@ def _tar_findings(tf, max_bytes, depth=0, prefix=""):
             else:
                 findings.append((WARN, "link member in archive: " + label))
             continue
-        if member_ext in _ARCHIVE_EXTS:
+        if member.isfifo() or member.isdev():
+            # FIFO and device members are how a tar smuggles in a
+            # node for the extracting process to create; they drew
+            # no finding at all in the first build (round-2
+            # campaign, D2-8).
+            findings.append((WARN, "special file member in archive "
+                                   "(fifo or device): " + label))
+            continue
+        content_archive = False
+        if member.isfile() and member.size > 0:
+            data = None
+            head = b""
+            try:
+                fh = tf.extractfile(member)
+                if fh is not None:
+                    if member.size <= _MAX_NESTED_READ:
+                        data = fh.read()
+                        head = data[:512]
+                    else:
+                        head = fh.read(512)
+            except Exception:
+                data, head = None, b""
+            cfindings, ckind = _content_findings(head, member_ext, label, data)
+            findings.extend(cfindings)
+            if ckind in _KIND_TO_ARCHIVE_EXT and member_ext not in _ARCHIVE_EXTS:
+                content_archive = True
+                findings.append((WARN, "nested archive member "
+                                       "(detected by content): " + label))
+                if depth < _MAX_NEST_DEPTH and member.size <= _MAX_NESTED_READ:
+                    try:
+                        if data is not None:
+                            payload = data
+                        else:
+                            fh = tf.extractfile(member)
+                            payload = fh.read() if fh is not None else b""
+                        findings.extend(_archive_bytes_findings(
+                            payload, _KIND_TO_ARCHIVE_EXT[ckind], max_bytes,
+                            depth + 1, label + "!"))
+                    except Exception:
+                        findings.append((WARN, "nested archive could not be "
+                                                "inspected: " + label))
+        if member_ext in _ARCHIVE_EXTS and not content_archive:
             findings.append((WARN, "nested archive member: " + label))
             if depth < _MAX_NEST_DEPTH and 0 < member.size <= _MAX_NESTED_READ:
                 try:
@@ -256,6 +373,11 @@ def structural_scan(path, max_bytes=DEFAULT_MAX_BYTES):
     with open(path, "rb") as fh:
         head = fh.read(512)
     kind = _detect_kind(head)
+    if kind is None and zipfile.is_zipfile(path):
+        # A zip with junk prepended (self-extracting style) has no
+        # signature at offset 0; it is still a readable zip and its
+        # members still need inspecting (round-3 campaign, D3-4).
+        kind = "zip"
     if kind is not None:
         allowed = _KIND_EXTENSIONS.get(kind, set())
         if ext not in allowed:
@@ -308,9 +430,28 @@ def _worse(a, b):
     return a if _RANK[a] >= _RANK[b] else b
 
 
+def _not_regular_result(path):
+    return {
+        "path": str(path),
+        "size": 0,
+        "sha256": None,
+        "verdict": WARN,
+        "layers_run": [],
+        "reasons": ["not a regular file (special file or dangling "
+                    "link); not scanned"],
+        "quarantined_as": None,
+    }
+
+
 def scan_file(path, quarantine_dir=None, clamscan_path=None,
               max_bytes=DEFAULT_MAX_BYTES):
     """Scan one file through every available layer. Returns a result dict."""
+    if not os.path.isfile(path):
+        # Opening a FIFO blocks until a writer appears; a device or
+        # a dangling symlink fails or worse. A hostile or accidental
+        # special file must never park or kill the gate (round-3
+        # campaign, D3-1 and D3-2).
+        return _not_regular_result(path)
     findings, size = structural_scan(path, max_bytes=max_bytes)
     verdict = PASS
     reasons = []
@@ -378,18 +519,73 @@ def scan_path(target, quarantine_dir=None, clamscan_path=None,
     """
     state = load_state(state_path)
     files = []
+    quarantine_abs = (os.path.abspath(quarantine_dir)
+                      if quarantine_dir else None)
     if os.path.isdir(target):
-        for root, _dirs, names in os.walk(target):
+        for root, dirs, names in os.walk(target):
+            if quarantine_abs:
+                # Quarantined copies are already handled; sweeping
+                # them again re-reported every blocked file forever
+                # (round-2 campaign, D2-11).
+                dirs[:] = [d for d in dirs
+                           if os.path.abspath(os.path.join(root, d))
+                           != quarantine_abs]
             for name in sorted(names):
                 files.append(os.path.join(root, name))
     else:
         files = [target]
     results = []
     skipped = 0
+    state_abs = os.path.abspath(state_path) if state_path else None
     for path in files:
-        digest = sha256_of(path)
-        if state.get(path, {}).get("sha256") == digest:
+        if state_abs and os.path.abspath(path) == state_abs:
+            # The sweep's own bookkeeping is not an arrival; a state
+            # file inside the swept tree changed on every run and
+            # was rescanned and re-reported forever (round-4
+            # campaign, D4-4).
+            continue
+        if not os.path.isfile(path):
+            # Special files and dangling links are reported, never
+            # opened, and never allowed to stop the sweep
+            # (round-3 campaign, D3-1 and D3-2).
+            results.append(_not_regular_result(path))
+            continue
+        try:
+            digest = sha256_of(path)
+        except OSError as exc:
+            results.append({
+                "path": str(path),
+                "size": 0,
+                "sha256": None,
+                "verdict": WARN,
+                "layers_run": [],
+                "reasons": ["could not be read: " + str(exc)],
+                "quarantined_as": None,
+            })
+            continue
+        prev = state.get(path, {})
+        if prev.get("sha256") == digest and prev.get("verdict"):
+            # Unchanged since its last scan. A previous non-PASS
+            # verdict still stands and is reported again: a sweep
+            # that goes quiet about a blocked file still sitting in
+            # the directory fails open at the report level. A state
+            # entry with no recorded verdict is not trusted for
+            # skipping at all — the file is scanned as new
+            # (round-2 campaign, D2-5).
             skipped += 1
+            if prev["verdict"] != PASS:
+                results.append({
+                    "path": str(path),
+                    "size": os.path.getsize(path),
+                    "sha256": digest,
+                    "verdict": prev["verdict"],
+                    "layers_run": [],
+                    "reasons": ["unchanged since its last scan, which "
+                                "returned {0}; the file is still "
+                                "present".format(prev["verdict"])],
+                    "quarantined_as": None,
+                    "previously_scanned": True,
+                })
             continue
         result = scan_file(path, quarantine_dir=quarantine_dir,
                            clamscan_path=clamscan_path, max_bytes=max_bytes)

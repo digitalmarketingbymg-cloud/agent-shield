@@ -26,6 +26,7 @@ import os
 import socket
 import ssl
 import time
+import urllib.parse
 import urllib.request
 import urllib.error
 
@@ -34,6 +35,14 @@ DOWN = "DOWN"
 
 
 def probe_http(url, timeout=10, insecure=False):
+    scheme = urllib.parse.urlparse(str(url)).scheme.lower()
+    if scheme not in ("http", "https"):
+        # urlopen would happily read a file:// target off local disk
+        # and the result came back UP with detail "HTTP None"
+        # (round-2 campaign, D2-14). This probe claims HTTP(S)
+        # reachability and nothing else.
+        return {"state": DOWN,
+                "detail": "unsupported URL scheme: {0}".format(scheme or "none")}
     ctx = None
     if insecure:
         ctx = ssl.create_default_context()
@@ -78,12 +87,25 @@ def load_state(state_path):
     if state_path and os.path.isfile(state_path):
         with open(state_path, "r", encoding="utf-8") as fh:
             try:
-                return json.load(fh)
+                data = json.load(fh)
             except json.JSONDecodeError as exc:
                 raise ValueError(
                     "watch state file is corrupt and cannot be "
                     "trusted: {0} ({1})".format(state_path, exc)
                 )
+        # Valid JSON in the wrong shape is just as unusable as a
+        # syntax error; the first build let it through to an
+        # AttributeError deep in check() (round-2 campaign, D2-12).
+        # The values inside the targets map need the same check —
+        # round 4 found a string value still crashed check().
+        targets = data.get("targets", {}) if isinstance(data, dict) else None
+        if (not isinstance(data, dict) or not isinstance(targets, dict)
+                or any(not isinstance(v, dict) for v in targets.values())):
+            raise ValueError(
+                "watch state file has an unexpected shape and "
+                "cannot be trusted: {0}".format(state_path)
+            )
+        return data
     return {}
 
 
@@ -106,21 +128,40 @@ def check(targets, state_path=None, probe=probe_target, timeout=10):
     previous = load_state(state_path)
     prev_targets = previous.get("targets", {})
     now = time.time()
+    # The module docstring promises the age of the state file is
+    # reported — a watch that stopped running is itself a finding.
+    # The first build never actually reported it (round-2 campaign,
+    # D2-13).
+    state_age = None
+    if state_path and os.path.isfile(state_path):
+        state_age = max(0.0, now - os.path.getmtime(state_path))
     results = []
     new_targets = {}
+    explicit_names = {str(t["name"]) for t in targets
+                      if isinstance(t, dict) and t.get("name")}
+    used_names = set()
     for idx, target in enumerate(targets):
         if not isinstance(target, dict) or not target.get("name"):
             # One malformed entry must not take the whole watch down
             # with it: it is reported as a DOWN target with the reason,
             # and every other target is still probed (2026-12-03
-            # test campaign).
+            # test campaign). The synthetic name must also stay
+            # unique: a real target literally named "<unnamed-0>"
+            # once shared a state slot with the synthetic one and
+            # the two were indistinguishable (round-4 campaign,
+            # D4-2).
             name = "<unnamed-{0}>".format(idx)
+            suffix = 1
+            while name in explicit_names or name in used_names:
+                name = "<unnamed-{0}-{1}>".format(idx, suffix)
+                suffix += 1
             outcome = {"state": DOWN,
                        "detail": "target needs a name and a url or "
                                  "a host and port"}
         else:
             name = str(target["name"])
             outcome = probe(target, timeout=timeout) if probe is probe_target else probe(target)
+        used_names.add(name)
         prior = prev_targets.get(name)
         if prior is None:
             status = "BASELINE"
@@ -141,6 +182,7 @@ def check(targets, state_path=None, probe=probe_target, timeout=10):
     down = [r for r in results if r["state"] == DOWN]
     return {
         "results": results,
+        "state_age_seconds": state_age,
         "summary": {
             "targets": len(results),
             "up": len(results) - len(down),
@@ -156,6 +198,9 @@ def render_text(report):
     s = report["summary"]
     lines.append(
         "targets: {targets}  up: {up}  down: {down}  changed: {changed}".format(**s))
+    age = report.get("state_age_seconds")
+    if age is not None:
+        lines.append("previous check: {0:.0f} seconds before this one".format(age))
     for r in report["results"]:
         lines.append("- {0}: {1} ({2}) [{3}]".format(
             r["name"], r["state"], r["detail"], r["status"]))

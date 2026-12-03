@@ -1,0 +1,1 @@
+{"components":[{"ecosystem":"npm","name":"example-web-app","packages":[{"name":"lodash","scope":"prod","version":"4.17.20"},{"name":"express","scope":"prod","version":"4.18.2"}],"runtimes":[{"name":"node","version":"20.11.0"}]},{"ecosystem":"pypi","name":"example-worker","packages":[{"name":"requests","scope":"prod","version":"2.31.0"}]}]}

@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-shield"
+version = "0.1.0"
+description = "A small, local security toolkit: advisory matching, an intake gate, a connection watch, and a containment pattern."
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "Apache-2.0"}
+
+[project.scripts]
+agent-shield = "agent_shield.cli:main"
+
+[tool.setuptools]
+packages = ["agent_shield"]
